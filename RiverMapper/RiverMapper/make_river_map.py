@@ -1609,7 +1609,8 @@ def clean_river_arcs_for_ocsmesh(river_arcs=None, total_arcs=None):
 
 def output_ocsmesh(
     output_dir, arc_shp_fname='total_arcs.shp',
-    outline_shp_fname='total_river_outline.shp', area_thres=0.7
+    outline_shp_fname='total_river_outline.shp', area_thres=0.7, *,
+    use_outline_union=ConfigRiverMap.DEFAULT_use_outline_union,
 ):
     '''
     Output the river polygons for OCSMesh.
@@ -1621,6 +1622,9 @@ def output_ocsmesh(
         area_thres: the threshold for the 2nd screening,
             which retains polygons that are largely inside the river outline.
             A larger value means more strict filtering.
+        use_outline_union: Test coverage by the union of intersecting
+            outlines. The default tests each outline individually to discard non-river
+	    polygons; enable it for marsh applications.
     Output:
         total_river_polys.shp: the name of the shapefile containing the river polygons
     '''
@@ -1638,62 +1642,81 @@ def output_ocsmesh(
 
     total_river_outline_cpp = gpd.read_file(f'{output_dir}/{outline_shp_fname}').to_crs(CPP_CRS)
 
-    # Perform the spatial join first using 'intersects' to find potential matches
-    def buffer_polygon(polygon):
-        area_sqrt = np.sqrt(polygon.area)  # Calculate the square root of the polygon's area
-        buffer_distance = area_sqrt * 0.1  # Buffer distance is 10% of this value
-        return polygon.buffer(buffer_distance)  # Return the buffered polygon
+    if use_outline_union:
+        # A marsh face can straddle outline boundaries. Union only its
+        # intersecting outlines so overlapping coverage is counted once.
+        outlines = total_river_outline_cpp.geometry.make_valid()
+        faces = total_polys_cpp.geometry.make_valid()
+        matches = sjoin(
+            faces.to_frame(), outlines.to_frame(), predicate='intersects'
+        )
+        poly_idx = []
+        for face_id, candidates in matches.groupby(level=0):
+            face = faces.loc[face_id]
+            if face.area <= 0:
+                continue
+            covered = unary_union(outlines.loc[candidates['index_right']])
+            if face.intersection(covered).area / face.area > area_thres:
+                poly_idx.append(face_id)
+    else:
+        # Require a single outline to cover the face to screen out islands
+        # enclosed by intersecting river outlines.
+        # Perform the spatial join first using 'intersects' to find potential matches
+        def buffer_polygon(polygon):
+            area_sqrt = np.sqrt(polygon.area)  # Calculate the square root of the polygon's area
+            buffer_distance = area_sqrt * 0.1  # Buffer distance is 10% of this value
+            return polygon.buffer(buffer_distance)  # Return the buffered polygon
 
-    total_river_outline_buf = total_river_outline_cpp.copy()
-    total_river_outline_buf['buffered_geometry'] = total_river_outline_buf.geometry.apply(buffer_polygon)
-    possible_matches = sjoin(
-        total_polys_cpp, total_river_outline_buf, how="inner", predicate="intersects"
-    )
-    # Initialize an empty list to store indices of strictly within polygons
-    poly_idx = []
-    # Iterate through each polygon in the original total_river_outline_cpp
-    logger.info('Filtering out land areas that are largely outside the river outline ...')
-    for idx, river_poly in tqdm(
-        total_river_outline_cpp.iterrows(), total=total_river_outline_cpp.shape[0]
-    ):
-        # Select polygons from total_polys_cpp that intersect with the current river_poly
-        intersecting_polys = possible_matches[possible_matches.index_right == idx]
+        total_river_outline_buf = total_river_outline_cpp.copy()
+        total_river_outline_buf['buffered_geometry'] = total_river_outline_buf.geometry.apply(buffer_polygon)
+        possible_matches = sjoin(
+            total_polys_cpp, total_river_outline_buf, how="inner", predicate="intersects"
+        )
+        # Initialize an empty list to store indices of strictly within polygons
+        poly_idx = []
+        # Iterate through each polygon in the original total_river_outline_cpp
+        logger.info('Filtering out land areas that are largely outside the river outline ...')
+        for idx, river_poly in tqdm(
+            total_river_outline_cpp.iterrows(), total=total_river_outline_cpp.shape[0]
+        ):
+            # Select polygons from total_polys_cpp that intersect with the current river_poly
+            intersecting_polys = possible_matches[possible_matches.index_right == idx]
 
-        # Check if each of these intersecting polygons is largely within the current river_poly
-        for _, poly in intersecting_polys.iterrows():
-            try:
-                # Validate geometries before performing operations
-                if not poly['geometry'].is_valid:
-                    warning_msg = (
-                        "Invalid geometry detected in poly: "
-                        f"{explain_validity(poly['geometry'])}"
-                    )
-                    logger.warning(warning_msg)
-                    poly['geometry'] = poly['geometry'].buffer(0)  # Attempt to fix the geometry
+            # Check if each of these intersecting polygons is largely within the current river_poly
+            for _, poly in intersecting_polys.iterrows():
+                try:
+                    # Validate geometries before performing operations
+                    if not poly['geometry'].is_valid:
+                        warning_msg = (
+                            "Invalid geometry detected in poly: "
+                            f"{explain_validity(poly['geometry'])}"
+                        )
+                        logger.warning(warning_msg)
+                        poly['geometry'] = poly['geometry'].buffer(0)  # Attempt to fix the geometry
 
-                if not river_poly['geometry'].is_valid:
-                    warning_msg = (
-                        "Invalid geometry detected in river_poly: "
-                        f"{explain_validity(river_poly['geometry'])}"
-                    )
-                    logger.warning(warning_msg)
-                    river_poly['geometry'] = river_poly['geometry'].buffer(0)  # Attempt to fix the geometry
+                    if not river_poly['geometry'].is_valid:
+                        warning_msg = (
+                            "Invalid geometry detected in river_poly: "
+                            f"{explain_validity(river_poly['geometry'])}"
+                        )
+                        logger.warning(warning_msg)
+                        river_poly['geometry'] = river_poly['geometry'].buffer(0)  # Attempt to fix the geometry
 
-                # Calculate the intersection area
-                intersection_area = poly['geometry'].intersection(river_poly['geometry']).area
+                    # Calculate the intersection area
+                    intersection_area = poly['geometry'].intersection(river_poly['geometry']).area
 
-                # Calculate the original area of the polygon
-                original_area = poly['geometry'].area
+                    # Calculate the original area of the polygon
+                    original_area = poly['geometry'].area
 
-                # Check if a big portion of the original area is within the river polygon
-                if original_area > 0:  # Occasionally, original_area can be zero
-                    if intersection_area / original_area > area_thres:
-                        poly_idx.append(poly.name)
+                    # Check if a big portion of the original area is within the river polygon
+                    if original_area > 0:  # Occasionally, original_area can be zero
+                        if intersection_area / original_area > area_thres:
+                            poly_idx.append(poly.name)
 
-            except shapely.errors.GEOSException as e:
-                err_msg = f"GEOSException during intersection calculation: {e}"
-                logger.error(err_msg)
-                continue  # Skip this polygon and move to the next one
+                except shapely.errors.GEOSException as e:
+                    err_msg = f"GEOSException during intersection calculation: {e}"
+                    logger.error(err_msg)
+                    continue  # Skip this polygon and move to the next one
 
     gpd.GeoDataFrame(
         crs=CPP_CRS, geometry=total_polys_cpp.loc[poly_idx, 'geometry']
@@ -1878,6 +1901,7 @@ def make_river_map(
         thalweg_const_depth=ConfigRiverMap.DEFAULT_thalweg_const_depth,
         i_piecewise_pseudo_channel=ConfigRiverMap.DEFAULT_i_piecewise_pseudo_channel,
         piecewise_pseudo_channel_ratios=ConfigRiverMap.DEFAULT_piecewise_pseudo_channel_ratios,
+        use_outline_union=ConfigRiverMap.DEFAULT_use_outline_union,
 ):
     '''
     [Core routine for making river maps]
@@ -1948,6 +1972,7 @@ def make_river_map(
     Reading from original tif files can be slow, so the default option is True |
 
     | i_OCSMesh | bool | Whether or not to generate polygon-based outputs to be used as inputs to OCSMesh |
+    | use_outline_union | bool | Use the union of intersecting outlines for OCSMesh polygon filtering |
     | i_DiagnosticsOutput | bool | whether to output diagnostic information |
 
     | i_pseudo_channel | int |
@@ -2773,7 +2798,10 @@ def make_river_map(
 
             # output if in serial mode, otherwise, the output is handled by the mpi driver
             if output_prefix == '':  # serial
-                output_ocsmesh(output_dir, 'total_arcs.shp', 'river_outline.shp')
+                output_ocsmesh(
+                    output_dir, 'total_arcs.shp', 'river_outline.shp',
+                    use_outline_union=use_outline_union,
+                )
 
             del total_river_outline_polys
 
