@@ -350,12 +350,7 @@ def river_map_mpi_driver(
             # outputs for OCSMesh
             if river_map_config.optional['i_OCSMesh']:
                 try:
-                    output_ocsmesh(
-                        output_dir, area_thres=0.85,
-                        use_outline_union=river_map_config.optional.get(
-                            'use_outline_union', False
-                        ),
-                    )
+                    output_ocsmesh(output_dir, area_thres=0.85)
                 except Exception as e:
                     logger.error('Error in outputting OCSMesh files: %s', e)
 

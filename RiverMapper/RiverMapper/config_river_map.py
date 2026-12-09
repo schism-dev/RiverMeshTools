@@ -48,7 +48,6 @@ class ConfigRiverMap():
     DEFAULT_output_prefix = ''
     DEFAULT_mpi_print_prefix = ''
     DEFAULT_i_OCSMesh = True
-    DEFAULT_use_outline_union = False
     DEFAULT_i_DiagnosticOutput = False
     DEFAULT_i_pseudo_channel = 2
     DEFAULT_pseudo_channel_width = 18
@@ -90,7 +89,6 @@ class ConfigRiverMap():
         thalweg_const_depth=DEFAULT_thalweg_const_depth,
         i_piecewise_pseudo_channel=DEFAULT_i_piecewise_pseudo_channel,
         piecewise_pseudo_channel_ratios=DEFAULT_piecewise_pseudo_channel_ratios,
-        use_outline_union=DEFAULT_use_outline_union,
     ):
         # see a description of the parameters at the beginning of the function make_river_map() in make_river_map.py
         self.optional = {
@@ -116,7 +114,6 @@ class ConfigRiverMap():
             'output_prefix': output_prefix,
             'mpi_print_prefix': mpi_print_prefix,
             'i_OCSMesh': i_OCSMesh,
-            'use_outline_union': use_outline_union,
             'i_DiagnosticOutput': i_DiagnosticOutput,
             'i_pseudo_channel': i_pseudo_channel,
             'pseudo_channel_width': pseudo_channel_width,
@@ -189,7 +186,6 @@ class ConfigRiverMap():
         '''
         return cls(
             i_pseudo_channel=3, pseudo_channel_width=20,
-            use_outline_union=True,
             nrow_pseudo_channel=5, length_width_ratio=5,
             along_channel_reso_thres=(4, 23),
             snap_point_reso_ratio=0.15, snap_arc_reso_ratio=0.15,
@@ -205,7 +201,6 @@ class ConfigRiverMap():
         '''
         return cls(
             i_pseudo_channel=3, pseudo_channel_width=20,
-            use_outline_union=True,
             nrow_pseudo_channel=5, length_width_ratio=30, R_coef=1.2,
             along_channel_reso_thres=(15, 25),
             snap_point_reso_ratio=0.15, snap_arc_reso_ratio=0.15,
@@ -221,7 +216,6 @@ class ConfigRiverMap():
         '''
         return cls(
             i_pseudo_channel=3, pseudo_channel_width=20,
-            use_outline_union=True,
             nrow_pseudo_channel=7, length_width_ratio=5.0,
             along_channel_reso_thres=(2, 10),
             snap_point_reso_ratio=0.1, snap_arc_reso_ratio=0.1,
