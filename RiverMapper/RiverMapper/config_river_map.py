@@ -55,6 +55,7 @@ class ConfigRiverMap():
     DEFAULT_nrow_pseudo_channel = 4
     DEFAULT_i_piecewise_pseudo_channel = False
     DEFAULT_piecewise_pseudo_channel_ratios = (5.0, 3.0, 1.0)
+    DEFAULT_pseudo_channel_vertex_widths_fname = None
     DEFAULT_dry_run_only = False
 
     def __init__(
@@ -89,6 +90,7 @@ class ConfigRiverMap():
         thalweg_const_depth=DEFAULT_thalweg_const_depth,
         i_piecewise_pseudo_channel=DEFAULT_i_piecewise_pseudo_channel,
         piecewise_pseudo_channel_ratios=DEFAULT_piecewise_pseudo_channel_ratios,
+        pseudo_channel_vertex_widths_fname=DEFAULT_pseudo_channel_vertex_widths_fname,
     ):
         # see a description of the parameters at the beginning of the function make_river_map() in make_river_map.py
         self.optional = {
@@ -122,6 +124,7 @@ class ConfigRiverMap():
             'dry_run_only': dry_run_only,
             'i_piecewise_pseudo_channel': i_piecewise_pseudo_channel,
             'piecewise_pseudo_channel_ratios': piecewise_pseudo_channel_ratios,
+            'pseudo_channel_vertex_widths_fname': pseudo_channel_vertex_widths_fname,
         }
 
     @classmethod

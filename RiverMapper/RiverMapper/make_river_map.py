@@ -881,18 +881,92 @@ def set_eta_thalweg(
     ]
 
 
-def get_fake_banks(thalweg, const_bank_width=3.0):
+def get_fake_banks(thalweg, const_bank_width=3.0, closed_ring=False, left_width=None, right_width=None):
     '''
-    Get fake banks for the thalweg by adding a constant width on each side
+    Get fake banks for the thalweg by adding a constant width on each side.
+    left_width and right_width optionally give the distance (m) from each
+    thalweg vertex to the left and right bank; both default to const_bank_width/2.
     '''
-    perp = get_perpendicular_angle(thalweg)
-    x_banks_right = thalweg[:, 0] + const_bank_width / 2.0 * np.cos(perp)
-    y_banks_right = thalweg[:, 1] + const_bank_width / 2.0 * np.sin(perp)
-    x_banks_left = thalweg[:, 0] + const_bank_width / 2.0 * np.cos(perp + np.pi)
-    y_banks_left = thalweg[:, 1] + const_bank_width / 2.0 * np.sin(perp + np.pi)
+    if closed_ring:
+        # Smooth the normal across the start/end vertex of the ring.
+        vertices = thalweg[:-1]
+        spacing = np.median(np.linalg.norm(np.diff(thalweg[:, :2], axis=0), axis=1))
+        padding = max(5, int(np.ceil(80 / spacing))) if spacing > 0 else 5
+        indices = np.arange(-padding, len(vertices) + padding) % len(vertices)
+        angles = get_perpendicular_angle(vertices[indices])[padding:padding + len(vertices)]
+        perp = np.r_[angles, angles[0]]
+    else:
+        perp = get_perpendicular_angle(thalweg)
+    if left_width is None:
+        left_width = const_bank_width / 2.0
+    if right_width is None:
+        right_width = const_bank_width / 2.0
+    x_banks_right = thalweg[:, 0] + right_width * np.cos(perp)
+    y_banks_right = thalweg[:, 1] + right_width * np.sin(perp)
+    x_banks_left = thalweg[:, 0] + left_width * np.cos(perp + np.pi)
+    y_banks_left = thalweg[:, 1] + left_width * np.sin(perp + np.pi)
     bank2bank_width = ((x_banks_left - x_banks_right)**2 + (y_banks_left - y_banks_right)**2)**0.5
 
     return x_banks_left, y_banks_left, x_banks_right, y_banks_right, perp, bank2bank_width
+
+
+def load_pseudo_channel_vertex_widths(fname, xyz_lonlat, l2g, n_shapes, default_half_width):
+    '''
+    Read per-vertex pseudo-channel side widths for the input thalwegs.
+
+    The file holds one point per input thalweg vertex with the fields
+    arc_id (0-based row in the thalweg shapefile), vertex_idx (0-based vertex
+    index within that line), left_w and right_w (distances in meters from the
+    vertex to the left and right pseudo banks). Missing vertices and NaN widths
+    fall back to default_half_width. Each point must coincide with the vertex it
+    names, so a file made for a different thalweg input is rejected.
+    '''
+    if len(l2g) != n_shapes:
+        raise ValueError('pseudo_channel_vertex_widths_fname requires all thalweg shapes to be valid lines')
+    points = gpd.read_file(fname)
+    missing = {'arc_id', 'vertex_idx', 'left_w', 'right_w'} - set(points.columns)
+    if missing:
+        raise ValueError(f'{fname} is missing field(s): {sorted(missing)}')
+    if points.crs is not None:
+        points = points.to_crs('epsg:4326')
+
+    side_widths = np.full((len(xyz_lonlat), 2), default_half_width, dtype=float)
+    arc_id = points['arc_id'].to_numpy(dtype=int)
+    vertex_idx = points['vertex_idx'].to_numpy(dtype=int)
+    n_vertices = np.array([len(idx) for idx in l2g])
+    if np.any(arc_id < 0) or np.any(arc_id >= len(l2g)):
+        raise ValueError(f'{fname}: arc_id outside the thalweg shapefile rows')
+    if np.any(vertex_idx < 0) or np.any(vertex_idx >= n_vertices[arc_id]):
+        raise ValueError(f'{fname}: vertex_idx outside the thalweg vertices')
+    global_idx = np.array([l2g[a][v] for a, v in zip(arc_id, vertex_idx)], dtype=int)
+    if len(np.unique(global_idx)) != len(global_idx):
+        raise ValueError(f'{fname}: duplicated (arc_id, vertex_idx) pairs')
+
+    coords = np.c_[points.geometry.x.to_numpy(), points.geometry.y.to_numpy()]
+    offset = np.abs(coords - xyz_lonlat[global_idx, :2]).max()
+    if offset > 1e-8:  # degrees, about 1 mm
+        raise ValueError(f'{fname}: points do not coincide with the thalweg vertices (max offset {offset} deg)')
+
+    widths = points[['left_w', 'right_w']].to_numpy(dtype=float)
+    if np.any(widths[np.isfinite(widths)] < 0):
+        raise ValueError(f'{fname}: side widths must be nonnegative')
+    side_widths[global_idx] = np.where(np.isfinite(widths), widths, default_half_width)
+    return side_widths
+
+
+def assemble_pseudo_channel_rows(thalweg, perp, arc_position, left_width, right_width):
+    '''
+    Place rows at signed offsets from the thalweg along the right-hand normal perp.
+    Positions 0, 0.5 and 1 are the left bank, the thalweg and the right bank.
+    Positions below 0.5 scale with left_width and positions above 0.5 with right_width,
+    so the thalweg row stays on the thalweg when the two sides differ.
+    This equals linear interpolation between the banks when the sides are equal.
+    '''
+    rel = 2.0 * (arc_position.reshape(-1, 1) - 0.5)
+    offset = np.where(rel < 0, rel * left_width.reshape(1, -1), rel * right_width.reshape(1, -1))
+    x_rows = thalweg[:, 0].reshape(1, -1) + offset * np.cos(perp).reshape(1, -1)
+    y_rows = thalweg[:, 1].reshape(1, -1) + offset * np.sin(perp).reshape(1, -1)
+    return x_rows, y_rows
 
 
 def get_two_banks(
@@ -1878,6 +1952,7 @@ def make_river_map(
         thalweg_const_depth=ConfigRiverMap.DEFAULT_thalweg_const_depth,
         i_piecewise_pseudo_channel=ConfigRiverMap.DEFAULT_i_piecewise_pseudo_channel,
         piecewise_pseudo_channel_ratios=ConfigRiverMap.DEFAULT_piecewise_pseudo_channel_ratios,
+        pseudo_channel_vertex_widths_fname=ConfigRiverMap.DEFAULT_pseudo_channel_vertex_widths_fname,
 ):
     '''
     [Core routine for making river maps]
@@ -1965,6 +2040,10 @@ def make_river_map(
     requires i_pseudo_channel=2. Search-limit failures may proceed to blending, while DEM coverage and keep checks remain active |
     | piecewise_pseudo_channel_ratios | tuple | (roughness window, minimum stretch, transition),
     relative to nearby low-turn bank widths; default (5, 3, 1). Core width remains pseudo_channel_width |
+    | pseudo_channel_vertex_widths_fname | str or None | optional point file of per-vertex side widths
+    for fixed-width pseudo channels (i_pseudo_channel 1 or 3), with fields arc_id, vertex_idx, left_w and right_w;
+    see load_pseudo_channel_vertex_widths. Rows left of the thalweg scale with left_w and rows right of it with
+    right_w; the cross-channel resolution recorded on the arcs stays pseudo_channel_width/(nrow-1) |
 
     <Outputs>:
     - total_arcs.shp: a shapefile containing all river arcs
@@ -2102,6 +2181,16 @@ def make_river_map(
     # Read additional field (dummy) if available. All dummy thalwegs will be preserved as is.
     thalweg_gdf = gpd.read_file(thalweg_shp_fname)
 
+    vertex_side_widths = None
+    if pseudo_channel_vertex_widths_fname is not None:
+        if i_pseudo_channel not in [1, 3]:
+            raise ValueError('pseudo_channel_vertex_widths_fname requires i_pseudo_channel 1 or 3')
+        vertex_side_widths = load_pseudo_channel_vertex_widths(
+            pseudo_channel_vertex_widths_fname, xyz_lonlat, l2g, len(thalweg_gdf), pseudo_channel_width / 2.0)
+        logger.info(
+            '%s per-vertex pseudo-channel side widths read from %s', mpi_print_prefix,
+            pseudo_channel_vertex_widths_fname)
+
     # "dummy" arcs will be preserved as is, without searching for banks and adding inner/outer arcs
     # This is different from points with z > 0, which still searches for banks and adds inner/outer arcs
     if "dummy" in thalweg_gdf.columns:
@@ -2144,6 +2233,7 @@ def make_river_map(
     thalwegs_lonlat = []
     thalwegs_smooth = []
     thalwegs_curv = []
+    thalwegs_side_widths = []
     thalweg_endpoints = np.empty((0, 2), dtype=float)
     if selected_thalweg is None:
         selected_thalweg = np.arange(len(l2g))
@@ -2161,6 +2251,7 @@ def make_river_map(
             thalwegs.append(xyz[idx, :])
             thalwegs_lonlat.append(xyz_lonlat[idx, :])
             thalwegs_curv.append(curv[idx])
+            thalwegs_side_widths.append(None if vertex_side_widths is None else vertex_side_widths[idx])
             thalweg_endpoints = np.r_[thalweg_endpoints, np.reshape(xyz[idx][0, :2], (1, 2))]
             thalweg_endpoints = np.r_[thalweg_endpoints, np.reshape(xyz[idx][-1, :2], (1, 2))]
             thalwegs_smooth.append(None)  # populated later in redistribute_arc
@@ -2351,10 +2442,24 @@ def make_river_map(
         # Find bank arcs and inner arcs
         # Under 4 cases (Case #), the quality_controlled flag is set to True
         quality_controlled = False
+        closed_ring = (
+            i_pseudo_channel == 3 and len(thalweg) > 2
+            and np.array_equal(thalweg[0, :2], thalweg[-1, :2])
+        )
+        side_widths = None
         if i_pseudo_channel in [1, 3]:  # for special features like levees and barrier islands, marshes
             quality_controlled = True  # (Case 1) always true for pseudo channel
-            x_banks_left, y_banks_left, x_banks_right, y_banks_right, _, width = get_fake_banks(
-                thalweg, const_bank_width=pseudo_channel_width)
+            if thalwegs_side_widths[i] is not None:
+                # thalweg holds the retained input vertices, so the input widths carry over directly
+                side_widths = thalwegs_side_widths[i][retained_idx]
+            x_banks_left, y_banks_left, x_banks_right, y_banks_right, fake_perp, width = get_fake_banks(
+                thalweg, const_bank_width=pseudo_channel_width, closed_ring=closed_ring,
+                left_width=None if side_widths is None else side_widths[:, 0],
+                right_width=None if side_widths is None else side_widths[:, 1],
+            )
+            if side_widths is not None:
+                # keep the nominal cross-channel resolution used for snapping and cleaning
+                width = np.full(len(thalweg), float(pseudo_channel_width))
             if inner_arc_pos_thalweg[i] is None:
                 inner_arc_position = set_inner_arc_position(
                     nrow_arcs=this_nrow_arcs, position_type='fake')
@@ -2557,10 +2662,14 @@ def make_river_map(
             sorted(-outer_arcs_positions), inner_arc_position, 1.0+outer_arcs_positions
         ].reshape(-1, 1)
 
-        x_river_arcs = x_banks_left.reshape(1, -1) + np.matmul(
-            arc_position, (x_banks_right-x_banks_left).reshape(1, -1))
-        y_river_arcs = y_banks_left.reshape(1, -1) + np.matmul(
-            arc_position, (y_banks_right-y_banks_left).reshape(1, -1))
+        if side_widths is not None:
+            x_river_arcs, y_river_arcs = assemble_pseudo_channel_rows(
+                thalweg, fake_perp, arc_position, side_widths[:, 0], side_widths[:, 1])
+        else:
+            x_river_arcs = x_banks_left.reshape(1, -1) + np.matmul(
+                arc_position, (x_banks_right-x_banks_left).reshape(1, -1))
+            y_river_arcs = y_banks_left.reshape(1, -1) + np.matmul(
+                arc_position, (y_banks_right-y_banks_left).reshape(1, -1))
 
         # record cross-channel (cc) resolution at each thalweg point
         cross_channel_reso = width/(this_nrow_arcs-1)
@@ -2611,6 +2720,8 @@ def make_river_map(
                     # although there will be a final cleanup,
                     # this is necessary because it make the intersection cleaner.
                     line = snap_vertices(line, cross_channel_reso * snap_point_reso_ratio)
+                    if closed_ring:
+                        line[-1] = line[0]
                     # ----------Save-------
                     # save final bank arcs
                     if k == 0:  # left bank
